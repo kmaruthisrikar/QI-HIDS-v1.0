@@ -71,7 +71,7 @@ def train():
     optimizer = optim.Adam(model.parameters(), lr=0.001)
     criterion = nn.CrossEntropyLoss()
     
-    epochs = 20
+    epochs = 40
     for epoch in range(epochs):
         model.train()
         total_loss = 0
@@ -108,9 +108,7 @@ def train():
             
         print(f"Epoch {epoch+1}/{epochs} | Loss: {total_loss/len(loader_kdd):.4f}")
 
-    # Save
-    torch.save(model.state_dict(), "models/tunneling_v1.pth")
-    print("Model saved to models/tunneling_v1.pth")
+    model.save_model("models/tunneling_v1.pth")
 
 if __name__ == "__main__":
     train()

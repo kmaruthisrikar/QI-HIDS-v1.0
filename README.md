@@ -1157,7 +1157,7 @@ Update all layers
 
 ---
 
-### 11 Universal Tunneling Learning Library: Beyond IDS
+### 10.8 Universal Tunneling Learning Library: Beyond IDS
 
 **The Tunneling Learning Paradigm**:
 While demonstrated here on Network Intrusion Detection (IDS), the **Tunneling Learning** architecture is a general-purpose solution for ANY AI system facing:
@@ -1168,24 +1168,25 @@ While demonstrated here on Network Intrusion Detection (IDS), the **Tunneling Le
 **Library File**: `models/tunneling_lib.py`
 
 **Universal Usage Pattern**:
-You can use `TunnelingNetwork` to stabilize *any* chaotic dataset, not just network traffic.
+You can use `UniversalTunnelingNetwork` to stabilize *any* chaotic dataset, not just network traffic.
 
 ```python
-from models.tunneling_lib import TunnelingNetwork
+from models.tunneling_lib import create_tunneling_model, UniversalTunnelingNetwork
 
-# 1. Initialize the Shared Brain
-model = UniversalTunnelingNetwork(latent_dim=128)
+# 1. Initialize with specific datasets (Factory Pattern)
+model = create_tunneling_model({
+    'crypto_market': 50,  # High noise!
+    'stable_bonds': 10    # Low noise
+}, latent_dim=128)
 
-# 2. Add ANY Data Sources (e.g., Financial Tickers, Medical Vitals)
-model.add_dataset('crypto_market', input_dim=50)   # High noise!
-model.add_dataset('stable_bonds', input_dim=10)    # Low noise
-
-# 3. Route & Stabilize
+# 2. Route & Stabilize
 # ⚡ CRITICAL: The library includes a built-in Z-Score Normalization engine.
-# The 'normalize' function automatically applies (x - μ) / σ to scale inputs
-# into the optimal range [-2, 2] for the Quantum Tunneling activation.
 clean_crypto = UniversalTunnelingNetwork.normalize(raw_crypto_data)
 output = model(clean_crypto, source='crypto_market')
+
+# 3. Save/Load Entire Configuration 
+model.save_model("my_universal_brain.pth")
+loaded_model = UniversalTunnelingNetwork.load_model("my_universal_brain.pth")
 ```
 
 This transforms the repository from a specific "IDS Project" into a **General-Purpose Geometric AI Framework**.

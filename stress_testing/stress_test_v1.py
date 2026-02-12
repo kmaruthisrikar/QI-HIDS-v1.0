@@ -6,7 +6,7 @@ sys.path.append(str(ROOT_DIR))
 import torch
 import torch.nn as nn
 import numpy as np
-from models.v1_engine import build_v1
+from models.tunneling_lib import UniversalTunnelingNetwork
 from loaders.kdd_loader import KDDLoader
 from loaders.cicids2017_loader import CICIDS2017Loader
 
@@ -24,12 +24,13 @@ def run_stress_tests():
     c_dim = X_c_probe.shape[1]
     print(f"Detected Architectural Dimensions: KDD={k_dim}, CIC={c_dim}")
 
-    model = build_v1(legacy_dim=k_dim, modern_dim=c_dim)
     try:
-        model.load_state_dict(torch.load("models/tunneling_v1.pth"))
+        model = UniversalTunnelingNetwork.load_model(ROOT_DIR / "models" / "tunneling_v1.pth", device=device)
         print("Loaded trained model weights.")
     except Exception as e:
-        print(f"WARNING: No trained weights found ({e}). Using random init.")
+        print(f"WARNING: No trained weights found ({e}). Building default.")
+        from models.v1_engine import build_v1
+        model = build_v1(legacy_dim=k_dim, modern_dim=c_dim).to(device)
     
     model.eval()
     

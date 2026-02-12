@@ -20,7 +20,7 @@ from colorama import init, Fore, Style
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT_DIR))
 
-from models.v1_engine import build_v1
+from models.tunneling_lib import UniversalTunnelingNetwork
 from loaders.kdd_loader import KDDLoader
 from loaders.cicids2017_loader import CICIDS2017Loader
 
@@ -100,9 +100,7 @@ X_c = torch.tensor(X_c, dtype=torch.float32).to(DEVICE)
 y_c = torch.tensor(y_c, dtype=torch.long).to(DEVICE)
 
 print(Fore.CYAN + "Loading model..." + Style.RESET_ALL)
-model = build_v1(legacy_dim=X_k.shape[1], modern_dim=X_c.shape[1])
-model.load_state_dict(torch.load(ROOT_DIR / "models" / "tunneling_v1.pth", map_location=DEVICE))
-model.to(DEVICE)
+model = UniversalTunnelingNetwork.load_model(ROOT_DIR / "models" / "tunneling_v1.pth", device=DEVICE)
 model.eval()
 print(Fore.GREEN + "Model loaded successfully.\n" + Style.RESET_ALL)
 

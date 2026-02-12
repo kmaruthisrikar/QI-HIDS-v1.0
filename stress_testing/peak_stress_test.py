@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT_DIR))
 
-from models.v1_engine import build_v1
+from models.tunneling_lib import UniversalTunnelingNetwork
 from loaders.kdd_loader import KDDLoader
 from loaders.cicids2017_loader import CICIDS2017Loader
 
@@ -34,8 +34,7 @@ def main():
         print(f"Data Init Error: {e}")
         return
 
-    model = build_v1(legacy_dim=k_dim, modern_dim=c_dim)
-    model.load_state_dict(torch.load(ROOT_DIR / "models" / "tunneling_v1.pth", map_location=device))
+    model = UniversalTunnelingNetwork.load_model(ROOT_DIR / "models" / "tunneling_v1.pth", device=device)
     model.eval()
     
     print("\n--- INITIATING PERFECT STORM ATTACK ---")
