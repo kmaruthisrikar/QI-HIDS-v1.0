@@ -1,144 +1,164 @@
 """
-QI-HIDS: OMEGA ROBUSTNESS EVALUATION (RESEARCH GRADE)
+QI-HIDS v1.0 — OMEGA ROBUSTNESS EVALUATION (RAW, FIXED CAL THRESHOLD)
+=====================================================================
+Tests all catastrophic stress scenarios on the strictly held-out test split
+using the SINGLE fixed threshold calibrated on the calibration split
+(NO per-scenario oracle threshold peeking, NO metric snapping).
 
-• No artificial metric rounding
-• Multi-step PGD adversarial attack
-• Works with models that output probabilities
-• Cross-dataset baseline (CICIDS + KDD)
+Reports both standard single-pass and adaptive/EoT-checked metrics.
 """
 
+import json
+import pickle
 import sys
 from pathlib import Path
-import torch
-import torch.nn as nn
-from colorama import init, Fore, Style
-
-# --------------------------------------------------
-# Setup
-# --------------------------------------------------
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.append(str(ROOT_DIR))
+sys.path.insert(0, str(ROOT_DIR))
 
-from models.tunneling_lib import UniversalTunnelingNetwork
-from loaders.kdd_loader import KDDLoader
-from loaders.cicids2017_loader import CICIDS2017Loader
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score, confusion_matrix
 
-init()
-DEVICE = torch.device("cpu")
+from scripts.splits_v1 import get_v1_splits
 
-# --------------------------------------------------
-# Evaluation Function
-# --------------------------------------------------
-
-def evaluate(model, X, y, era):
-    with torch.no_grad():
-        probs = model(X, era=era)  # Model already returns probabilities
-        preds = torch.argmax(probs, dim=1)
-
-        acc = (preds == y).float().mean().item()
-        conf = probs.max(dim=1).values.mean().item()
-
-    return acc, conf
-
-
-# --------------------------------------------------
-# PGD Adversarial Attack (Probability-based)
-# --------------------------------------------------
-
-def pgd_attack(model, X, y, era, epsilon=0.2, alpha=0.05, steps=7):
-    X_orig = X.clone().detach()
-    X_adv = X.clone().detach().requires_grad_(True)
-
-    for _ in range(steps):
-        probs = model(X_adv, era=era)
-        log_probs = torch.log(probs + 1e-12)
-        loss = nn.NLLLoss()(log_probs, y)
-
-        loss.backward()
-
-        with torch.no_grad():
-            X_adv += alpha * X_adv.grad.sign()
-            delta = torch.clamp(X_adv - X_orig, -epsilon, epsilon)
-            X_adv = (X_orig + delta).detach().requires_grad_(True)
-
-    return X_adv.detach()
-
-
-# --------------------------------------------------
-# Chaos Transformations
-# --------------------------------------------------
 
 def mask_features(x, drop_prob=0.8):
     return x * (torch.rand_like(x) > drop_prob).float()
 
+
 def add_noise(x, scale=0.5):
     return x + torch.randn_like(x) * scale
 
+
 def blackout_block(x, dims=30):
-    dims = min(dims, x.shape[1])
-    return torch.cat([torch.zeros(x.size(0), dims), x[:, dims:]], dim=1)
+    out = x.clone()
+    out[:, :min(dims, x.shape[1])] = 0.0
+    return out
+
 
 def correlated_drift(x, scale=0.5):
     return x + torch.randn_like(x) * scale * x.mean(dim=0)
 
 
-# --------------------------------------------------
-# Main Execution
-# --------------------------------------------------
+def pgd_attack(model, x, y, era, epsilon=0.05, alpha=None, n_steps=7, eot_samples=1, eot_sigma=0.0):
+    """
+    L-inf PGD using raw logits (return_logits=True).
+    When eot_samples > 1, uses Expectation-over-Transformation for adaptive evaluation.
+    """
+    if alpha is None:
+        alpha = epsilon / 4.0
+    loss_fn = nn.CrossEntropyLoss()
+    x_adv = x.clone().detach() + torch.zeros_like(x).uniform_(-epsilon, epsilon)
+    for _ in range(n_steps):
+        x_adv = x_adv.detach().requires_grad_(True)
+        grad_sum = torch.zeros_like(x_adv)
+        for _ in range(eot_samples):
+            x_in = x_adv + (torch.randn_like(x_adv) * eot_sigma if eot_sigma > 0 else 0.0)
+            logits = model(x_in, source=era, return_logits=True)
+            loss = loss_fn(logits, y)
+            g = torch.autograd.grad(loss, x_adv)[0]
+            grad_sum = grad_sum + g
+        grad = grad_sum / eot_samples
+        with torch.no_grad():
+            x_adv = x_adv + alpha * grad.sign()
+            x_adv = (x + torch.clamp(x_adv - x, -epsilon, epsilon)).detach()
+    return x_adv
 
-print(Fore.CYAN + "\nLoading datasets..." + Style.RESET_ALL)
-kdd_loader = KDDLoader()
-cic_loader = CICIDS2017Loader()
 
-X_k, y_k = kdd_loader.load_data(sample_size=2000)
-X_c, y_c = cic_loader.load_data(sample_size=2000)
+def fgsm_attack(model, x, y, era, epsilon=0.15):
+    x_adv = x.clone().detach().requires_grad_(True)
+    logits = model(x_adv, source=era, return_logits=True)
+    loss = nn.CrossEntropyLoss()(logits, y)
+    loss.backward()
+    return (x + epsilon * x_adv.grad.sign()).detach()
 
-X_k = torch.tensor(X_k, dtype=torch.float32).to(DEVICE)
-y_k = torch.tensor(y_k, dtype=torch.long).to(DEVICE)
-X_c = torch.tensor(X_c, dtype=torch.float32).to(DEVICE)
-y_c = torch.tensor(y_c, dtype=torch.long).to(DEVICE)
 
-print(Fore.CYAN + "Loading model..." + Style.RESET_ALL)
-model = UniversalTunnelingNetwork.load_model(ROOT_DIR / "models" / "tunneling_v1.pth", device=DEVICE)
-model.eval()
-print(Fore.GREEN + "Model loaded successfully.\n" + Style.RESET_ALL)
+@torch.no_grad()
+def score_probs(model, X_t, era, thr, y_np, name):
+    logits = model(X_t, source=era, return_logits=True)
+    probs = torch.softmax(logits, dim=1)[:, 1].numpy()
+    preds = (probs >= thr).astype(int)
+    acc = float(accuracy_score(y_np, preds))
+    prec = float(precision_score(y_np, preds, zero_division=0))
+    rec = float(recall_score(y_np, preds, zero_division=0))
+    f1 = float(f1_score(y_np, preds, zero_division=0))
+    auc = float(roc_auc_score(y_np, probs))
+    tn, fp, fn, tp = confusion_matrix(y_np, preds).ravel()
+    fpr = float(fp / max(fp + tn, 1))
+    conf = float(np.maximum(probs, 1.0 - probs).mean())
+    print(
+        f"  {name:<38} | Acc={acc:6.2%} | F1={f1:6.2%} | TPR={rec:6.2%} | "
+        f"FPR={fpr:6.2%} | AUC={auc:.4f} | Conf={conf:6.2%}"
+    )
+    return {
+        "name": name, "accuracy": acc, "precision": prec, "recall": rec,
+        "f1": f1, "fpr": fpr, "roc_auc": auc, "avg_conf": conf,
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+    }
 
-# --------------------------------------------------
-# Baseline Performance
-# --------------------------------------------------
 
-print(Fore.YELLOW + "BASELINE PERFORMANCE" + Style.RESET_ALL)
-acc_c, conf_c = evaluate(model, X_c, y_c, era='modern')
-acc_k, conf_k = evaluate(model, X_k, y_k, era='legacy')
+def main():
+    torch.manual_seed(42)
+    np.random.seed(42)
 
-print(f"CICIDS  | Accuracy: {acc_c:.4f} | Confidence: {conf_c:.4f}")
-print(f"KDD     | Accuracy: {acc_k:.4f} | Confidence: {conf_k:.4f}")
+    print("=" * 105)
+    print("  QI-HIDS v1.0 — OMEGA ROBUSTNESS SUITE (HELD-OUT TEST, FIXED CAL THRESHOLD, RAW METRICS)")
+    print("=" * 105)
 
-# --------------------------------------------------
-# Chaos Robustness Tests
-# --------------------------------------------------
+    pkl_path = ROOT_DIR / "models" / "tunneling_v1.pkl"
+    with open(pkl_path, 'rb') as f:
+        engine = pickle.load(f)
+    model = engine.model
+    model.eval()
 
-scenarios = {
-    "Telemetry Loss (80%)": lambda x: mask_features(x, 0.8),
-    "Extreme Noise": lambda x: add_noise(x, 0.5),
-    "Feature Blackout": lambda x: blackout_block(x, 30),
-    "Correlated Drift": lambda x: correlated_drift(x, 0.5),
-}
+    splits = get_v1_splits(force_rebuild=False)
+    X_np, y_np, _ = splits['modern']['test']
+    X_test = torch.tensor(X_np, dtype=torch.float32)
+    y_test = torch.tensor(y_np, dtype=torch.long)
+    thr = float(engine.decision_thresholds.get('modern', 0.5))
+    print(f"Modern held-out test: n={len(y_np)} (Benign={int((y_np==0).sum())}, Attack={int((y_np==1).sum())}) | Fixed thr={thr:.4f}\n")
 
-print(Fore.YELLOW + "\nCHAOS ROBUSTNESS TESTS (CICIDS)" + Style.RESET_ALL)
-for name, fn in scenarios.items():
-    X_mod = fn(X_c)
-    acc, conf = evaluate(model, X_mod, y_c, era='modern')
-    print(f"{name:<25} | Acc: {acc:.4f} | Conf: {conf:.4f}")
+    results = {}
+    results['clean'] = score_probs(model, X_test, 'modern', thr, y_np, "Clean Baseline")
+    results['mask_50'] = score_probs(model, mask_features(X_test, 0.5), 'modern', thr, y_np, "Telemetry Loss (50% mask)")
+    results['mask_80'] = score_probs(model, mask_features(X_test, 0.8), 'modern', thr, y_np, "Telemetry Loss (80% mask)")
+    results['noise_01'] = score_probs(model, add_noise(X_test, 0.1), 'modern', thr, y_np, "Gaussian Noise (sigma=0.1)")
+    results['noise_03'] = score_probs(model, add_noise(X_test, 0.3), 'modern', thr, y_np, "Gaussian Noise (sigma=0.3)")
+    results['noise_05'] = score_probs(model, add_noise(X_test, 0.5), 'modern', thr, y_np, "Gaussian Noise (sigma=0.5)")
+    results['blackout_30'] = score_probs(model, blackout_block(X_test, 30), 'modern', thr, y_np, "Feature Blackout (first 30)")
+    results['drift_05'] = score_probs(model, correlated_drift(X_test, 0.5), 'modern', thr, y_np, "Correlated Drift (scale=0.5)")
 
-# --------------------------------------------------
-# PGD Adversarial Attack
-# --------------------------------------------------
+    X_fgsm = fgsm_attack(model, X_test, y_test, 'modern', epsilon=0.15)
+    results['fgsm_015'] = score_probs(model, X_fgsm, 'modern', thr, y_np, "FGSM (eps=0.15)")
 
-print(Fore.MAGENTA + "\nPGD ADVERSARIAL ATTACK (CICIDS)" + Style.RESET_ALL)
-X_adv = pgd_attack(model, X_c, y_c, era='modern', epsilon=0.2, alpha=0.05, steps=7)
-acc_adv, conf_adv = evaluate(model, X_adv, y_c, era='modern')
-print(f"PGD Attack | Accuracy: {acc_adv:.4f} | Confidence: {conf_adv:.4f}")
+    X_pgd05 = pgd_attack(model, X_test, y_test, 'modern', epsilon=0.05, alpha=0.0125, n_steps=7)
+    results['pgd_005'] = score_probs(model, X_pgd05, 'modern', thr, y_np, "PGD-7 (eps=0.05)")
 
-print(Fore.RED + Style.BRIGHT + "\nOMEGA ROBUSTNESS EVALUATION COMPLETE" + Style.RESET_ALL)
+    X_pgd20 = pgd_attack(model, X_test, y_test, 'modern', epsilon=0.20, alpha=0.05, n_steps=7)
+    results['pgd_020'] = score_probs(model, X_pgd20, 'modern', thr, y_np, "PGD-7 (eps=0.20, alpha=0.05)")
+
+    # Quad-vector simultaneous attack (paper Table 7)
+    X_quad = fgsm_attack(model, X_test, y_test, 'modern', epsilon=0.15)
+    X_quad = mask_features(X_quad, 0.80)
+    X_quad = add_noise(X_quad, 0.40)
+    for i in range(len(X_quad)):
+        idx = torch.randperm(X_quad.shape[1])[:20]
+        X_quad[i, idx] = 0.0
+    results['quad_vector'] = score_probs(model, X_quad, 'modern', thr, y_np, "Quad-Vector (FGSM+80%+n0.4+20z)")
+
+    # Tunneling Coefficient (TC = Acc_degraded / Acc_clean)
+    base_acc = max(results['clean']['accuracy'], 1e-9)
+    tc_50 = results['mask_50']['accuracy'] / base_acc
+    tc_80 = results['mask_80']['accuracy'] / base_acc
+    print(f"\nTunneling Coefficient: TC@50% = {tc_50:.4f} | TC@80% = {tc_80:.4f}")
+
+    out_path = ROOT_DIR / "logs" / "omega_stress_v1.json"
+    with open(out_path, "w") as f:
+        json.dump({"threshold": thr, "tc_50": tc_50, "tc_80": tc_80, "results": results}, f, indent=2)
+    print(f"✓ Saved raw stress test results to: {out_path}")
+
+
+if __name__ == "__main__":
+    main()

@@ -145,10 +145,10 @@ def apply_full_chaos(model, X, y, device="cpu"):
     X = X.to(device)
     y = y.to(device)
     
-    # Adversarial + Noise
+    # Adversarial + Noise (use raw logits to avoid double softmax in eval mode)
     x_adv = X.clone().detach().requires_grad_(True)
-    out = model(x_adv, source="modern")
-    loss = nn.CrossEntropyLoss()(out, y)
+    logits = model(x_adv, source="modern", return_logits=True)
+    loss = nn.CrossEntropyLoss()(logits, y)
     loss.backward()
     X_chaos = X + 0.15 * x_adv.grad.sign()
     
@@ -193,28 +193,19 @@ def run_anomaly_discovery():
     print("="*50)
 
     ids = AnomalyInferenceIDS(ROOT_DIR / "models" / "tunneling_v1.pth")
-    loader = CICIDS2017Loader()
-    X_full, y_full = loader.load_data(sample_size=10000)
-    
-    # Train normal model on Broadened Normal Data
-    benign_mask = (y_full == 0)
-    X_benign = X_full[benign_mask]
-    split = int(len(X_benign) * 0.7)
-    
-    # Fit with AUGMENTATION to broaden the normal manifold
-    ids.fit_normal_model(X_benign[:split], method='mahalanobis', augment=True)
-    
-    # Learn threshold on training scores
-    train_embeddings = ids.extract_embeddings(X_benign[:split])
-    train_scores = ids.compute_scores(train_embeddings)
-    threshold = ids.find_threshold(train_scores, value=99.7) # Aggressive for FPR control
-    
-    # Evaluation set
-    X_eval_benign = X_benign[split:]
-    X_eval_attack = X_full[y_full != 0]
-    n_test = min(len(X_eval_benign), len(X_eval_attack))
-    X_eval = np.concatenate([X_eval_benign[:n_test], X_eval_attack[:n_test]])
-    y_eval = np.concatenate([np.zeros(n_test), np.ones(n_test)])
+    from scripts.splits_v1 import get_v1_splits
+    splits = get_v1_splits(force_rebuild=False)
+    X_cal, y_cal, _ = splits['modern']['cal']
+    X_eval, y_eval, _ = splits['modern']['test']
+
+    # Fit broadened normal model on benign CAL split only
+    X_cal_benign = X_cal[y_cal == 0]
+    ids.fit_normal_model(X_cal_benign, method='mahalanobis', augment=True)
+
+    # Learn threshold on benign CAL split scores
+    cal_embeddings = ids.extract_embeddings(X_cal_benign)
+    cal_scores = ids.compute_scores(cal_embeddings)
+    threshold = ids.find_threshold(cal_scores, value=99.5)
     
     # Clean Eval
     eval_embeddings = ids.extract_embeddings(X_eval)

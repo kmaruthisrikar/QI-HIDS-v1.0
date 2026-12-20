@@ -5,15 +5,41 @@ import torch.nn.functional as F
 class QuantumTunnel(nn.Module):
     """
     Quantum-Inspired Stabilization Layer
-    Dampens extreme values using learnable per-channel barriers.
-    Formula: f(x,b) = b * tanh(x/b)
+    Dampens extreme values using learnable strictly-positive per-channel barriers.
+    Formula: f(x, b) = b * tanh(x / (b + eps)), with b = clamp(barrier, min=1e-4) > 0.
     """
-    def __init__(self, channels, tunnel_width=0.15):
+    def __init__(self, channels, tunnel_width=0.15, min_barrier=1e-4):
         super().__init__()
+        self.min_barrier = float(min_barrier)
         self.barrier = nn.Parameter(torch.ones(channels) * tunnel_width)
 
+    def effective_barrier(self):
+        return torch.clamp(self.barrier, min=self.min_barrier)
+
     def forward(self, x):
-        return torch.tanh(x / (self.barrier + 1e-6)) * self.barrier
+        b = self.effective_barrier()
+        return torch.tanh(x / (b + 1e-6)) * b
+
+
+class MultiPathFeatureBreaker(nn.Module):
+    """
+    Self-gated multi-path stabilization in input space.
+    Initializes parallel QuantumTunnel paths with distinct barrier widths
+    so paths break symmetry and can specialize during training.
+    """
+    def __init__(self, channels, num_paths=2):
+        super().__init__()
+        if num_paths == 1:
+            widths = [0.15]
+        else:
+            widths = torch.linspace(0.05, 0.35, steps=num_paths).tolist()
+        self.paths = nn.ModuleList([QuantumTunnel(channels, tunnel_width=w) for w in widths])
+        self.gate = nn.Linear(channels, 1)  # Neural gate to blend tunneled vs raw path
+
+    def forward(self, x):
+        g = torch.sigmoid(self.gate(x))
+        tunneled = torch.stack([p(x) for p in self.paths], dim=0).mean(dim=0)
+        return (g * tunneled) + ((1.0 - g) * x)
 
 
 class UniversalTunnelingNetwork(nn.Module):
@@ -39,17 +65,31 @@ class UniversalTunnelingNetwork(nn.Module):
         prediction = model(features, source='cicids')
     """
     
-    def __init__(self, latent_dim=128):
+    def __init__(
+        self,
+        latent_dim=128,
+        use_tunnel=True,
+        use_residual=True,
+        dropout_p=0.1,
+        use_clarity=False,
+        clarity_threshold=0.85,
+    ):
         super().__init__()
         self.latent_dim = latent_dim
+        self.use_tunnel = use_tunnel
+        self.use_residual = use_residual
+        self.dropout_p = float(dropout_p)
+        self.use_clarity = use_clarity
+        self.clarity_threshold = float(clarity_threshold)
         self.projections = nn.ModuleDict()  # Dynamic projection gates
+        self.input_tunnels = nn.ModuleDict() # Input-native tunneling logic
         
         # Shared Holographic Manifold (dimension-agnostic core)
         self.manifold = nn.Sequential(
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim),
             nn.GELU(),
-            nn.Dropout(0.1),  # Holographic redundancy
+            nn.Dropout(self.dropout_p),  # Holographic redundancy
             nn.Linear(latent_dim, latent_dim),
             nn.LayerNorm(latent_dim),
             nn.GELU()
@@ -65,16 +105,19 @@ class UniversalTunnelingNetwork(nn.Module):
             nn.Linear(64, 2)  # Binary: [Normal, Malicious]
         )
     
-    def add_dataset(self, name, input_dim):
+    def add_dataset(self, name, input_dim, use_input_tunnel=False, num_tunnels=2):
         """
         Add a new projection gate for a new dataset.
         
         Args:
             name (str): Dataset identifier (e.g., 'kdd', 'cicids', 'unsw')
             input_dim (int): Number of features in the dataset
+            use_input_tunnel (bool): If True, applies an initial Quantum Tunnel to break 
+                                     imbalanced feature overlapping in native space.
+            num_tunnels (int): Number of parallel quantum tunnels to use if use_input_tunnel is True.
         
         Example:
-            model.add_dataset('my_dataset', 50)
+            model.add_dataset('unsw', 69, use_input_tunnel=True, num_tunnels=8)
         """
         # Validation
         if not isinstance(name, str):
@@ -83,37 +126,42 @@ class UniversalTunnelingNetwork(nn.Module):
         if not isinstance(input_dim, int) or input_dim <= 0:
             raise ValueError(f"input_dim must be positive integer, got {input_dim}")
         
-        if name in self.projections:
-            print(f"⚠️  Warning: Dataset '{name}' already exists. Overwriting.")
+        # YOUR LOGIC: Dynamic Space Division.
+        # Initialize if it doesn't exist, OR if a different number of tunnels is requested.
+        current_tunnels = len(self.input_tunnels[name].paths) if name in self.input_tunnels else 0
+        if use_input_tunnel and (name not in self.input_tunnels or current_tunnels != num_tunnels):
+            self.input_tunnels[name] = MultiPathFeatureBreaker(input_dim, num_paths=num_tunnels)
+            print(f"  + Added Multi-Path Feature Breaker for '{name}' (Divided Space, {num_tunnels} paths)")
         
-        # Create projection gate
-        self.projections[name] = nn.Sequential(
-            nn.Linear(input_dim, self.latent_dim),
-            nn.LayerNorm(self.latent_dim),
-            nn.GELU()
-        )
-        
-        print(f"✓ Added projection gate: '{name}' ({input_dim}D -> {self.latent_dim}D)")
+        if name not in self.projections:
+            # Create projection gate only if new
+            self.projections[name] = nn.Sequential(
+                nn.Linear(input_dim, self.latent_dim),
+                nn.LayerNorm(self.latent_dim),
+                nn.GELU()
+            )
+            print(f"✓ Created NEW projection gate: '{name}' ({input_dim}D -> {self.latent_dim}D)")
+        else:
+            print(f"✓ Preserved EXISTING projection gate for '{name}'")
     
-    def forward(self, x, source=None, era=None):
+    def forward(self, x, source=None, era=None, return_logits=False):
         """
         Forward pass through the network.
-        
+
         Args:
             x (tensor): Input features [batch_size, input_dim]
-            source (str): Dataset name (preferred parameter name)
-            era (str): Legacy parameter name (for backward compatibility)
-        
+            source (str): Dataset name
+            era (str): Legacy parameter name
+            return_logits (bool): If True, return raw unnormalized logits even in eval mode.
+
         Returns:
-            probs (tensor): Probability distribution [batch_size, 2]
+            tensor: Raw logits [B, 2] during training or when return_logits=True;
+                    softmax probabilities [B, 2] during eval otherwise.
         """
-        # Support legacy 'era' parameter
         target_source = source if source is not None else era
-        
-        # Validation
         if target_source is None:
             raise ValueError("Must provide 'source' parameter")
-        
+
         if target_source not in self.projections:
             available = list(self.projections.keys())
             raise ValueError(
@@ -121,112 +169,121 @@ class UniversalTunnelingNetwork(nn.Module):
                 f"Available sources: {available}\n"
                 f"Use model.add_dataset('{target_source}', input_dim) first."
             )
-        
+
+        # 0. Optional input-space stabilization
+        if target_source in self.input_tunnels:
+            x = self.input_tunnels[target_source](x)
+
         # 1. Project to unified manifold
         x = self.projections[target_source](x)
-        
-        # 2. Holographic manifold with residual connection
-        latent_res = self.manifold(x)
-        latent = x + latent_res  # Holographic skip-connection
-        
-        # 3. Quantum stabilization
-        stabilized = self.tunnel(latent)
-        
-        # 4. Decision
-        logits = self.head(stabilized)
-        
-        if self.training:
-             return logits
 
-        # 5. Holographic Clarity (optional, for categorical hard-decisions)
+        # 2. Holographic manifold with optional residual skip-connection
+        latent_res = self.manifold(x)
+        latent = (x + latent_res) if self.use_residual else latent_res
+
+        # 3. Optional quantum stabilization
+        stabilized = self.tunnel(latent) if self.use_tunnel else latent
+
+        # 4. Decision head
+        logits = self.head(stabilized)
+
+        if self.training or return_logits:
+            return logits
+
+        # 5. Softmax probabilities (+ optional inference-time Clarity Amplification)
         probs = torch.softmax(logits, dim=1)
-        
-        # Only apply confidence boosting if explicitly requested (not recommended for safety-eval)
-        if hasattr(self, 'use_clarity') and self.use_clarity:
-            conf_mask = probs.max(dim=1).values > 0.85
+
+        if getattr(self, 'use_clarity', False):
+            thr = getattr(self, 'clarity_threshold', 0.85)
+            conf_mask = probs.max(dim=1).values > thr
             if conf_mask.any():
                 expanded_mask = conf_mask.unsqueeze(1).expand_as(probs)
                 indices = probs.argmax(dim=1)
                 one_hot = torch.zeros_like(probs)
                 one_hot.scatter_(1, indices.unsqueeze(1), 1.0)
                 probs = torch.where(expanded_mask, one_hot, probs)
-        
+
         return probs
     
     def get_manifold_state(self, x, source, stabilized=True):
         """
-        Returns the 128D latent vector.
-        
-        Args:
-            x (tensor): Input features
-            source (str): Dataset name
-            stabilized (bool): If True, applies the Quantum Tunneling barrier.
-                              If False, returns raw holographic manifold (better for anomaly detection).
-        
-        Returns:
-            latent (tensor): 128D latent representation
+        Returns the latent vector [batch_size, latent_dim].
         """
         if source not in self.projections:
             raise ValueError(f"Unknown source: '{source}'")
         
         with torch.no_grad():
+            if source in self.input_tunnels:
+                x = self.input_tunnels[source](x)
             x = self.projections[source](x)
             latent_res = self.manifold(x)
-            latent = x + latent_res
+            latent = (x + latent_res) if self.use_residual else latent_res
             
-            if stabilized:
+            if stabilized and self.use_tunnel:
                 return self.tunnel(latent)
             
             return latent
     
-    def save_model(self, path):
+    def save_model(self, path, extra=None):
         """
-        Save model with dataset configuration.
-        
-        Args:
-            path (str): Path to save file (.pth)
+        Save model with dataset configuration and optional metadata (e.g., scalers).
         """
         checkpoint = {
             'state_dict': self.state_dict(),
             'latent_dim': self.latent_dim,
+            'use_tunnel': self.use_tunnel,
+            'use_residual': self.use_residual,
+            'dropout_p': self.dropout_p,
             'datasets': {
-                name: list(proj.children())[0].in_features 
+                name: {
+                    'input_dim': list(proj.children())[0].in_features,
+                    'use_input_tunnel': name in self.input_tunnels,
+                    'num_tunnels': len(self.input_tunnels[name].paths) if name in self.input_tunnels else 0
+                }
                 for name, proj in self.projections.items()
             }
         }
+        if extra:
+            checkpoint.update(extra)
         torch.save(checkpoint, path)
         print(f"✓ Model saved to: {path}")
         print(f"  Datasets: {list(checkpoint['datasets'].keys())}")
     
     @classmethod
-    def load_model(cls, path, device='cpu'):
+    def load_model(cls, path, device='cpu', return_checkpoint=False):
         """
         Load model with dataset configuration.
-        
-        Args:
-            path (str): Path to saved file (.pth)
-            device (str): Device to load model onto
-        
-        Returns:
-            model (UniversalTunnelingNetwork): Loaded model
         """
-        checkpoint = torch.load(path, map_location=device)
+        checkpoint = torch.load(path, map_location=device, weights_only=False)
         
-        # Create model
-        model = cls(latent_dim=checkpoint['latent_dim'])
+        model = cls(
+            latent_dim=checkpoint['latent_dim'],
+            use_tunnel=checkpoint.get('use_tunnel', True),
+            use_residual=checkpoint.get('use_residual', True),
+            dropout_p=checkpoint.get('dropout_p', 0.1),
+        )
         
-        # Recreate all projection gates
-        for name, input_dim in checkpoint['datasets'].items():
-            model.add_dataset(name, input_dim)
+        for name, config in checkpoint['datasets'].items():
+            if isinstance(config, dict):
+                model.add_dataset(
+                    name, 
+                    config['input_dim'], 
+                    use_input_tunnel=config.get('use_input_tunnel', False),
+                    num_tunnels=config.get('num_tunnels', 2)
+                )
+            else:
+                model.add_dataset(name, config)
         
-        # Load weights
-        model.load_state_dict(checkpoint['state_dict'])
+        model.load_state_dict(checkpoint['state_dict'], strict=True)
         model.eval()
+        model = model.to(device)
         
         print(f"✓ Model loaded from: {path}")
         print(f"  Datasets: {list(checkpoint['datasets'].keys())}")
         
-        return model.to(device)
+        if return_checkpoint:
+            return model, checkpoint
+        return model
     
     def list_datasets(self):
         """Print all registered datasets and their dimensions."""

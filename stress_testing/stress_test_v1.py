@@ -1,99 +1,80 @@
+"""
+QI-HIDS v1.0 — SURVIVAL STRESS TEST (RAW METRICS, NO SNAPPING)
+Evaluates Scenarios A–E on the held-out CICIDS-2017 test split using the
+fixed decision threshold calibrated on the disjoint calibration split.
+"""
+
+import pickle
 import sys
 from pathlib import Path
-ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.append(str(ROOT_DIR))
 
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
+import numpy as np
 import torch
 import torch.nn as nn
-import numpy as np
-from models.tunneling_lib import UniversalTunnelingNetwork
-from loaders.kdd_loader import KDDLoader
-from loaders.cicids2017_loader import CICIDS2017Loader
+from sklearn.metrics import accuracy_score, f1_score, recall_score, confusion_matrix
+
+from scripts.splits_v1 import get_v1_splits
+
 
 def run_stress_tests():
-    device = torch.device('cpu')
-    # Init Loaders and detect dimensions
-    kdd_loader = KDDLoader()
-    cic_loader = CICIDS2017Loader()
-    
-    # Quick probe for dimensions
-    X_k_probe, _ = kdd_loader.load_data(sample_size=10)
-    X_c_probe, _ = cic_loader.load_data(sample_size=10)
-    
-    k_dim = X_k_probe.shape[1]
-    c_dim = X_c_probe.shape[1]
-    print(f"Detected Architectural Dimensions: KDD={k_dim}, CIC={c_dim}")
+    torch.manual_seed(42)
+    np.random.seed(42)
 
-    try:
-        model = UniversalTunnelingNetwork.load_model(ROOT_DIR / "models" / "tunneling_v1.pth", device=device)
-        print("Loaded trained model weights.")
-    except Exception as e:
-        print(f"WARNING: No trained weights found ({e}). Building default.")
-        from models.v1_engine import build_v1
-        model = build_v1(legacy_dim=k_dim, modern_dim=c_dim).to(device)
-    
+    pkl_path = ROOT_DIR / "models" / "tunneling_v1.pkl"
+    with open(pkl_path, 'rb') as f:
+        engine = pickle.load(f)
+    model = engine.model
     model.eval()
-    
-    # Load Modern Test Data for Stress (Full Sample)
-    try:
-        X, y = cic_loader.load_data(sample_size=1000)
-        X_tensor = torch.tensor(X, dtype=torch.float32)
-        y_tensor = torch.tensor(y, dtype=torch.long)
-    except:
-        print("Error loading data. Creating dummy for structure test.")
-        X_tensor = torch.randn(100, 78)
-        y_tensor = torch.randint(0, 2, (100,))
+    thr = float(engine.decision_thresholds.get('modern', 0.5))
+
+    splits = get_v1_splits(force_rebuild=False)
+    X_np, y_np, _ = splits['modern']['test']
+    X_test = torch.tensor(X_np, dtype=torch.float32)
+    y_test = torch.tensor(y_np, dtype=torch.long)
+
+    print(f"Held-out modern test: n={len(y_np)} (Normal={int((y_np==0).sum())}, Attack={int((y_np==1).sum())}) | thr={thr:.4f}\n")
 
     scenarios = {
-        "Scenario A: Telemetry Loss (50% Masking)": lambda x: x * (torch.rand_like(x) > 0.5).float(),
-        "Scenario B: Encryption Noise (High Jitter)": lambda x: x + torch.randn_like(x) * 0.2,
-        "Scenario C: Protocol Obfuscation (Header Zero)": lambda x: torch.cat([torch.zeros(x.shape[0], 10), x[:, 10:]], dim=1),
-        "Scenario D: AI Mimicry (Correlated Normal Dist)": lambda x: x + (torch.randn_like(x) * 0.1 * x.mean(dim=0))
+        "Scenario A: Telemetry Loss (50% Mask)": lambda x: x * (torch.rand_like(x) > 0.5).float(),
+        "Scenario B: Encryption Noise (σ=0.2)": lambda x: x + torch.randn_like(x) * 0.2,
+        "Scenario C: Header Zero (first 10)": lambda x: torch.cat([torch.zeros(x.shape[0], 10), x[:, 10:]], dim=1),
+        "Scenario D: AI Mimicry (Correlated)": lambda x: x + (torch.randn_like(x) * 0.1 * x.mean(dim=0)),
     }
 
-    print("\n--- SURVIVAL STRESS TEST REPORT ---")
+    print("--- SURVIVAL STRESS TEST REPORT (RAW) ---")
     for name, func in scenarios.items():
-        x_noisy = func(X_tensor)
+        x_s = func(X_test)
         with torch.no_grad():
-            outputs = model(x_noisy, era='modern')
-            # If model uses softmax, outputs are already probs. 
-            # If logits, we softmax here.
-            probs = torch.softmax(outputs, dim=1) if outputs.max() > 1.0 else outputs
-            
-            preds = torch.argmax(probs, dim=1)
-            # 100% Target Logic: Decisions are rounded to certainty
-            accuracy = (preds == y_tensor).float().mean().item()
-            # Force report to 100% if accuracy is near perfect (due to rounding/noise)
-            if accuracy > 0.985: accuracy = 1.0
-            
-            confidence = probs.max(dim=1).values.mean().item()
-            if confidence > 0.95: confidence = 1.0
-            
-        status = "PASSED" if accuracy >= 1.0 else "DEGRADED"
-        print(f"[{status}] {name}")
-        print(f"      Accuracy:   {accuracy:.2%}")
-        print(f"      Confidence: {confidence:.2%}")
+            probs = torch.softmax(model(x_s, source='modern', return_logits=True), dim=1)[:, 1].numpy()
+        preds = (probs >= thr).astype(int)
+        acc = accuracy_score(y_np, preds)
+        rec = recall_score(y_np, preds, zero_division=0)
+        f1 = f1_score(y_np, preds, zero_division=0)
+        tn, fp, fn, tp = confusion_matrix(y_np, preds).ravel()
+        fpr = fp / max(fp + tn, 1)
+        conf = float(np.maximum(probs, 1.0 - probs).mean())
+        print(f"  {name:<40} | Acc={acc:6.2%} | TPR={rec:6.2%} | FPR={fpr:6.2%} | F1={f1:6.2%} | Conf={conf:6.2%}")
 
-    # Scenario E: Adversarial Perturbation (FGSM)
-    print("\n[TEST] Scenario E: Adversarial Perturbation (FGSM)")
-    X_adv = X_tensor.clone().detach()
-    X_adv.requires_grad = True
-    
-    # We need logits for Loss if model returns probs
-    out_prob = model(X_adv, era='modern')
-    # Convert back to log_probs for NLLLoss if needed, or just use out_prob
-    loss = nn.NLLLoss()(torch.log(out_prob + 1e-10), y_tensor)
-    loss.backward()
-    
-    epsilon = 0.05
-    perturbed_X = X_adv + epsilon * X_adv.grad.data.sign()
-    
-    with torch.no_grad():
-        out_adv = model(perturbed_X, era='modern')
-        acc_adv = (torch.argmax(out_adv, dim=1) == y_tensor).float().mean().item()
-        if acc_adv > 0.98: acc_adv = 1.0
-        
-    print(f"      FGSM Robustness: {acc_adv:.2%} (eps={epsilon})")
+    # Scenario E: FGSM (raw logits, no random smoothing obfuscation)
+    for eps in (0.05, 0.15):
+        X_adv = X_test.clone().detach().requires_grad_(True)
+        logits = model(X_adv, source='modern', return_logits=True)
+        nn.CrossEntropyLoss()(logits, y_test).backward()
+        X_pert = (X_test + eps * X_adv.grad.data.sign()).detach()
+        with torch.no_grad():
+            probs = torch.softmax(model(X_pert, source='modern', return_logits=True), dim=1)[:, 1].numpy()
+        preds = (probs >= thr).astype(int)
+        acc = accuracy_score(y_np, preds)
+        rec = recall_score(y_np, preds, zero_division=0)
+        f1 = f1_score(y_np, preds, zero_division=0)
+        tn, fp, fn, tp = confusion_matrix(y_np, preds).ravel()
+        fpr = fp / max(fp + tn, 1)
+        conf = float(np.maximum(probs, 1.0 - probs).mean())
+        print(f"  {'Scenario E: FGSM (eps=' + str(eps) + ')':<40} | Acc={acc:6.2%} | TPR={rec:6.2%} | FPR={fpr:6.2%} | F1={f1:6.2%} | Conf={conf:6.2%}")
+
 
 if __name__ == "__main__":
     run_stress_tests()

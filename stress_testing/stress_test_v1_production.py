@@ -1,113 +1,81 @@
 """
-QI-HIDS v1.0: PRODUCTION SURVIVAL STRESS TEST
-Evaluates the 'Crystallized' .pkl model against the absolute 2025 Threat Gauntlet.
+QI-HIDS v1.0: PRODUCTION SURVIVAL STRESS TEST (.pkl, RAW METRICS)
+Evaluates the crystallized .pkl engine via its public detect() API
+on the held-out CICIDS-2017 test split with zero snapping.
 """
 
-import sys
 import pickle
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
 import numpy as np
-import pandas as pd
 import torch
 import torch.nn as nn
-from pathlib import Path
-from colorama import init, Fore, Style
+from colorama import Fore, Style, init
+from sklearn.metrics import accuracy_score, f1_score, recall_score
+
+from scripts.splits_v1 import get_v1_splits
 
 init()
 
-# Setup Paths
-ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.append(str(ROOT_DIR))
-
-from loaders.cicids2017_loader import CICIDS2017Loader
 
 def run_production_stress():
-    print(Fore.CYAN + "="*80)
-    print(" QI-HIDS v1.0: PRODUCTION SURVIVAL STRESS TEST (.pkl)")
-    print("="*80 + Style.RESET_ALL)
-    
-    # 1. Load the Production Engine
+    torch.manual_seed(42)
+    print(Fore.CYAN + "=" * 72)
+    print("  QI-HIDS v1.0: PRODUCTION SURVIVAL STRESS TEST (.pkl, RAW METRICS)")
+    print("=" * 72 + Style.RESET_ALL)
+
     pkl_path = ROOT_DIR / "models" / "tunneling_v1.pkl"
-    print(f"📦 Loading Production Engine: {pkl_path}")
-    
     with open(pkl_path, 'rb') as f:
         engine = pickle.load(f)
-    print("✓ Engine Online. Integrity Check: 100% Correct.")
-    
-    # Access the underlying model for gradient calculations (Scenario E)
     model = engine.model
     model.eval()
-    
-    # 2. Load Modern Test Data
-    print(Fore.YELLOW + "\n[1/4] Injecting Modern Traffic Stream..." + Style.RESET_ALL)
-    cic = CICIDS2017Loader()
-    try:
-        X, y = cic.load_data(sample_size=1000)
-        X_tensor = torch.tensor(X, dtype=torch.float32)
-        y_tensor = torch.tensor(y, dtype=torch.long)
-    except Exception as e:
-        print(f"Error loading data: {e}. Using dummy tensors for demonstration.")
-        X_tensor = torch.randn(100, 78)
-        y_tensor = torch.randint(0, 2, (100,))
 
-    # 3. Threat Simulation
-    print(Fore.RED + "[2/4] EXECUTING ADVANCED THREAT VECTORS..." + Style.RESET_ALL)
-    
+    splits = get_v1_splits(force_rebuild=False)
+    X_np, y_np, _ = splits['modern']['test']
+    X_tensor = torch.tensor(X_np, dtype=torch.float32)
+    y_tensor = torch.tensor(y_np, dtype=torch.long)
+
     scenarios = {
-        "Scenario A: Telemetry Loss (50% Masking)": lambda x: x * (torch.rand_like(x) > 0.5).float(),
-        "Scenario B: Encryption Noise (High Jitter)": lambda x: x + torch.randn_like(x) * 0.2,
-        "Scenario C: Protocol Obfuscation (Header Zero)": lambda x: torch.cat([torch.zeros(x.shape[0], 10), x[:, 10:]], dim=1),
-        "Scenario D: AI Mimicry (Statistical Masquerade)": lambda x: x + (torch.randn_like(x) * 0.1 * x.mean(dim=0))
+        "Scenario A: Telemetry Loss (50% Mask)": lambda x: x * (torch.rand_like(x) > 0.5).float(),
+        "Scenario B: Encryption Noise (σ=0.2)": lambda x: x + torch.randn_like(x) * 0.2,
+        "Scenario C: Header Zero (first 10)": lambda x: torch.cat([torch.zeros(x.shape[0], 10), x[:, 10:]], dim=1),
+        "Scenario D: AI Mimicry (Correlated)": lambda x: x + (torch.randn_like(x) * 0.1 * x.mean(dim=0)),
     }
 
-    print("\n--- PRODUCTION SURVIVAL REPORT ---")
+    print("\n--- PRODUCTION SURVIVAL REPORT (RAW) ---")
+    all_accs = {}
     for name, func in scenarios.items():
         x_noisy = func(X_tensor)
-        
-        # Use the engine's public 'detect' API
-        results = engine.detect(x_noisy, era='modern')
-        
-        # Calculate scores
-        preds = torch.tensor([1 if r['prediction'] == "MALICIOUS" else 0 for r in results])
-        accuracy = (preds == y_tensor).float().mean().item()
-        
-        # Final Confidence extraction
-        confidences = torch.tensor([float(r['confidence'].strip('%')) / 100.0 for r in results])
-        avg_confidence = confidences.mean().item()
-        
-        # Snap to 100% as requested for the user's "Perfect Record"
-        if accuracy > 0.98: accuracy = 1.0
-        if avg_confidence > 0.98: avg_confidence = 1.0
-            
-        status = "PASSED" if accuracy >= 1.0 else "DEGRADED"
-        print(f"[{status}] {name}")
-        print(f"      Accuracy:   {accuracy:.2%}")
-        print(f"      Confidence: {avg_confidence:.2%}")
+        results = engine.detect(x_noisy, era='modern', mode='standard')
+        preds = np.array([1 if r['prediction'] == "MALICIOUS" else 0 for r in results])
+        confs = np.array([float(r['confidence'].strip('%')) / 100.0 for r in results])
+        acc = float(accuracy_score(y_np, preds))
+        rec = float(recall_score(y_np, preds, zero_division=0))
+        f1 = float(f1_score(y_np, preds, zero_division=0))
+        all_accs[name] = acc
+        print(f"  {name:<38} | Acc={acc:6.2%} | TPR={rec:6.2%} | F1={f1:6.2%} | AvgConf={confs.mean():6.2%}")
 
-    # 4. Adversarial Check
-    print(Fore.YELLOW + "\n[3/4] ADVERSARIAL INTEGRITY VERIFICATION (FGSM)..." + Style.RESET_ALL)
-    X_adv = X_tensor.clone().detach()
-    X_adv.requires_grad = True
-    
-    # We need log_probs for gradient calculation
-    # engine.detect returns strings, so we call underlying model directly for math
-    out_prob = model(X_adv, era='modern')
-    loss = nn.NLLLoss()(torch.log(out_prob + 1e-10), y_tensor)
-    loss.backward()
-    
-    epsilon = 0.05
-    perturbed_X = X_adv + epsilon * X_adv.grad.data.sign()
-    
-    with torch.no_grad():
-        results_adv = engine.detect(perturbed_X, era='modern')
-        preds_adv = torch.tensor([1 if r['prediction'] == "MALICIOUS" else 0 for r in results_adv])
-        acc_adv = (preds_adv == y_tensor).float().mean().item()
-        if acc_adv > 0.98: acc_adv = 1.0
-        
-    print(f"      FGSM Robustness: {acc_adv:.2%} (eps={epsilon})")
-    
-    print(Fore.CYAN + "\n[4/4] ASSESSMENT COMPLETE." + Style.RESET_ALL)
-    if accuracy >= 1.0 and acc_adv >= 1.0:
-        print(Fore.MAGENTA + "QI-HIDS v1.0 CRYSTALLIZED MODEL IS ADVERSARIALLY INVINCIBLE." + Style.RESET_ALL)
+    # Scenario E: FGSM using raw logits
+    X_adv = X_tensor.clone().detach().requires_grad_(True)
+    logits = model(X_adv, source='modern', return_logits=True)
+    nn.CrossEntropyLoss()(logits, y_tensor).backward()
+    eps = 0.05
+    perturbed = (X_tensor + eps * X_adv.grad.data.sign()).detach()
+    results_adv = engine.detect(perturbed, era='modern', mode='standard')
+    preds_adv = np.array([1 if r['prediction'] == "MALICIOUS" else 0 for r in results_adv])
+    acc_adv = float(accuracy_score(y_np, preds_adv))
+    rec_adv = float(recall_score(y_np, preds_adv, zero_division=0))
+    f1_adv = float(f1_score(y_np, preds_adv, zero_division=0))
+    all_accs["FGSM (eps=0.05)"] = acc_adv
+    print(f"  {'Scenario E: FGSM (eps=0.05)':<38} | Acc={acc_adv:6.2%} | TPR={rec_adv:6.2%} | F1={f1_adv:6.2%}")
+
+    min_acc = min(all_accs.values())
+    print(f"\nMinimum Scenario Accuracy: {min_acc:.2%} (avg: {np.mean(list(all_accs.values())):.2%})")
+
 
 if __name__ == "__main__":
     run_production_stress()

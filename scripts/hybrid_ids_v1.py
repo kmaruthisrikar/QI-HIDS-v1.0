@@ -155,20 +155,20 @@ class HybridDetectionIDS:
         
         return {
             "title": title, "accuracy": acc, "precision": p, "recall": r, 
-            "f1": r, "auc": auc_score, "tpr": tpr, "fpr": fpr, "cm": cm
+            "f1": f1, "auc": auc_score, "tpr": tpr, "fpr": fpr, "cm": cm
         }
 
 def apply_chaos(model, X, y, device="cpu"):
     """
-    Simulates Catastrophic corruption.
+    Simulates Catastrophic corruption using raw logits for FGSM.
     """
     X = X.to(device)
     y = y.to(device)
     
-    # Adversarial FGSM (eps=0.15)
+    # Adversarial FGSM (eps=0.15) on raw logits
     x_adv = X.clone().detach().requires_grad_(True)
-    out = model(x_adv, source="modern")
-    loss = nn.CrossEntropyLoss()(out, y)
+    logits = model(x_adv, source="modern", return_logits=True)
+    loss = nn.CrossEntropyLoss()(logits, y)
     loss.backward()
     X_chaos = X + 0.15 * x_adv.grad.sign()
     
@@ -226,34 +226,27 @@ def run_hybrid_discovery():
     print(" QI-HIDS v1.0: HYBRID MANIFOLD-CLASSIFIER IDS")
     print("="*60)
 
-    # 1. Setup
+    # 1. Setup using disjoint CAL (fit manifold & threshold) and TEST (evaluate only)
     ids = HybridDetectionIDS(ROOT_DIR / "models" / "tunneling_v1.pth")
-    loader = CICIDS2017Loader()
-    X_full, y_full = loader.load_data(sample_size=10000)
-    
-    # Separate training for Manifold
-    benign_mask = (y_full == 0)
-    X_benign = X_full[benign_mask]
-    split = int(len(X_benign) * 0.7)
-    
-    # Fit Normal Manifold
-    train_embeddings, _ = ids.extract_features(X_benign[:split])
-    ids.fit_normal_manifold(train_embeddings)
-    
-    # 2. Evaluation Set
-    X_test_benign = X_benign[split:]
-    X_test_attack = X_full[y_full != 0]
-    n_eval = min(len(X_test_benign), len(X_test_attack))
-    X_eval = np.concatenate([X_test_benign[:n_eval], X_test_attack[:n_eval]])
-    y_eval = np.concatenate([np.zeros(n_eval), np.ones(n_eval)])
-    
-    # 3. Learn Optimal Hybrid Threshold
-    emb_th, prob_th = ids.extract_features(X_eval)
-    dist_th = ids.compute_anomaly_scores(emb_th)
-    risk_th = ids.compute_hybrid_risk(prob_th, dist_th, adaptive=False)
-    ids.learn_threshold(risk_th, y_eval, method='youden')
-    
-    # 4. Comparative Evaluation
+    from scripts.splits_v1 import get_v1_splits
+    splits = get_v1_splits(force_rebuild=False)
+    X_cal, y_cal, _ = splits['modern']['cal']
+    X_eval, y_eval, _ = splits['modern']['test']
+
+    # Fit Normal Manifold on benign CAL split
+    X_cal_benign = X_cal[y_cal == 0]
+    cal_benign_emb, _ = ids.extract_features(X_cal_benign)
+    ids.fit_normal_manifold(cal_benign_emb)
+
+    # 2. Learn anomaly-only & hybrid thresholds strictly on CAL split (no test leakage!)
+    emb_cal, prob_cal = ids.extract_features(X_cal)
+    dist_cal = ids.compute_anomaly_scores(emb_cal)
+    a_norm_cal = ids.dist_scaler.transform(dist_cal.reshape(-1, 1)).flatten()
+    a_thresh = float(np.percentile(a_norm_cal[y_cal == 0], 95))
+    risk_cal = ids.compute_hybrid_risk(prob_cal, dist_cal, adaptive=False)
+    ids.learn_threshold(risk_cal, y_cal, method='youden')
+
+    # 3. Comparative Evaluation on strictly held-out TEST split
     def run_suite(X_data, y_true, title):
         emb, probs = ids.extract_features(X_data)
         dists = ids.compute_anomaly_scores(emb)
@@ -263,9 +256,8 @@ def run_hybrid_discovery():
         c_preds = (probs > 0.5).astype(int)
         c_met = ids.evaluate(y_true, c_preds, probs, "Classifier Only")
         
-        # Anomaly Only Accuracy (at its own threshold)
+        # Anomaly Only Accuracy (threshold fitted on CAL split)
         a_norm = ids.dist_scaler.transform(dists.reshape(-1, 1)).flatten()
-        a_thresh = np.percentile(a_norm[y_true==0], 95)
         a_preds = (a_norm > a_thresh).astype(int)
         a_met = ids.evaluate(y_true, a_preds, a_norm, "Anomaly Only")
         

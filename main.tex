@@ -1,0 +1,229 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Tunneling Learning: A Quantum-Inspired Paradigm for Sample-Efficient and Catastrophe-Resilient Intrusion Detection}
+
+\author{
+\IEEEauthorblockN{R. Vasanth Kumar Mehta, Kolachana Maruthi Srikar, K. Harshawardhan\thanks{Corresponding author: K. Harshawardhan (rm24ce007@kanchiuniv.ac.in).}, and D. Jeevan Kumar}
+\IEEEauthorblockA{\textit{Department of Computer Science and Engineering} \\
+\textit{Sri Chandrasekharendra Saraswathi Viswa Mahavidyalaya (SCSVMV)} \\
+Kanchipuram, India \\
+\{vasanth.mehta, 11249m015, rm24ce007, jeevankumar\}@kanchiuniv.ac.in}
+}
+
+\maketitle
+
+\begin{abstract}
+Modern machine learning intrusion detection systems (IDS) are typically evaluated on clean, complete benchmark traffic, yet real deployments experience packet loss, encryption-like noise, header obfuscation, and adversarial perturbations. We introduce \textit{Tunneling Learning} (QI-HIDS v1.0), a compact dual-era neural architecture (\textbf{57,666 parameters}) combining asymmetric projection gates (38-D legacy and 78-D modern features), a shared 128-D residual manifold, a bounded learnable \textit{QuantumTunnel} stabilization layer ($\beta_i > 0$), and per-era Mahalanobis and logit-based Free Energy out-of-distribution (OOD) guardrails. Trained with only 10,000 samples per domain using multi-regime chaos and progressive PGD-7 adversarial training, QI-HIDS v1.0 achieves \textbf{99.85\%} raw / \textbf{99.61\%} deduplicated accuracy on disjoint KDD Cup 1999 (38-D, 10,000 test flows), \textbf{0.9570 ROC-AUC} on the unseen-attack NSL-KDD \texttt{KDDTest+} benchmark, and \textbf{99.30\%} accuracy (\textbf{98.23\% F1}, \textbf{0.9995 ROC-AUC}; 99.40\% at threshold 0.50) across all eight CICIDS-2017 CSV files (4,000 held-out flows). Under severe degradation, it retains \textbf{98.20\%} accuracy at 50\% feature loss ($\text{TC}=0.9889$), \textbf{94.73\%} at 80\% feature loss (95.62\% at threshold 0.50; $\text{TC}=0.9539$, vs.\ 80.45\% for a Standard DNN and 60.35\% for Linear SVM), \textbf{98.72\%} under white-box PGD-7 at $\epsilon=0.20$ (98.90\% at threshold 0.50, vs.\ 68.27\% for Standard DNN), and \textbf{84.08\%} (\textbf{53.40\% F1}, \textbf{0.8316 AUC}) under simultaneous quad-vector catastrophe. Reproducible code, logs, and figures are archived at \url{https://doi.org/10.5281/zenodo.18596236}.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Tunneling Learning, intrusion detection, adversarial robustness, sample efficiency, catastrophic resilience, quantum-inspired computing
+\end{IEEEkeywords}
+
+\section{Introduction}
+Real-world intrusion detection operates under non-ideal telemetry: dropped packets, encrypted/noisy payloads, truncated headers, adversarial evasion, and heterogeneous feature spaces across legacy and modern eras. While classical IDS models achieve high clean-data accuracy, they degrade sharply under feature loss and iterative adversarial perturbation.
+
+We present \textit{Tunneling Learning} (implemented as QI-HIDS v1.0), a compact 57,666-parameter architecture that couples:
+\begin{itemize}
+    \item \textbf{Asymmetric Era Gates} mapping 38-D legacy (KDD Cup 1999 / NSL-KDD) and 78-D modern (CICIDS-2017) traffic into a unified 128-D latent manifold.
+    \item \textbf{Residual Holographic Manifold} with LayerNorm, GELU, skip connection, and 10\% dropout to distribute detection signals across latent channels.
+    \item \textbf{Bounded QuantumTunnel Stabilization} using learnable strictly positive per-channel barriers $\beta_i > 0$ guaranteeing boundedness and 1-Lipschitz non-amplification.
+    \item \textbf{Multi-Regime Training \& Per-Era OOD Guardrails} combining clean traffic, dedicated noise-free random masking (up to 80\%), compound quad-noise corruption, progressive PGD-7 ($\epsilon: 0.05 \to 0.22$), and per-era Mahalanobis + raw-logit Free Energy rejection.
+\end{itemize}
+
+\section{Related Work}
+Few-shot learning methods such as Prototypical Networks \cite{snell2017}, Matching Networks \cite{vinyals2016}, and MAML \cite{finn2017} reduce label requirements, while transfer learning \cite{oquab2014} and augmentation \cite{zhang2018,cubuk2019} improve generalization. Adversarial vulnerability \cite{szegedy2014,goodfellow2015} has motivated PGD adversarial training \cite{madry2018}, randomized smoothing \cite{cohen2019}, and evaluations against adaptive attacks \cite{carlini2017}, as well as analyses of defensive distillation \cite{papernot2016}. Signature systems such as Snort \cite{roesch1999} and Suricata \cite{suricata2010} rely on handcrafted rules. Physics- and quantum-inspired methods \cite{farhi2014,han2002,biamonte2017,greydanus2019,chen2018} motivate smooth, bounded neural transformations executed on standard classical hardware.
+
+\section{Tunneling Learning Architecture}
+
+\subsection{Overview and Complexity}
+Figure~\ref{fig:architecture} illustrates the five-stage pipeline totaling exactly \textbf{57,666} trainable parameters (Table~\ref{tab:complexity}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.92\columnwidth]{architecture_diagram.png}
+\caption{QI-HIDS v1.0 Tunneling Learning architecture (57,666 trainable parameters), showing asymmetric 38-D and 78-D input gates, the shared 128-D residual manifold, bounded QuantumTunnel layer ($\beta > 0$), two-layer decision head ($128 \to 64 \to 2$), and per-era OOD guardrail.}
+\label{fig:architecture}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\caption{Model Complexity by Component}
+\label{tab:complexity}
+\begin{tabular}{llr}
+\toprule
+\textbf{Component} & \textbf{Computation} & \textbf{Params} \\
+\midrule
+Legacy gate & Linear($38\to128$) + LN(128) & 5,248 \\
+Modern gate & Linear($78\to128$) + LN(128) & 10,368 \\
+Shared manifold & $2\times[\text{Linear}(128\to128)+\text{LN}(128)]$ & 33,536 \\
+QuantumTunnel & 128 learnable $\beta_i > 0$ (init 0.15) & 128 \\
+Decision head & Linear($128\to64$) + Linear($64\to2$) & 8,386 \\
+\midrule
+\textbf{Total} & & \textbf{57,666} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Asymmetric Gates and Residual Manifold}
+For each domain $e \in \{\text{legacy}, \text{modern}\}$ with numeric inputs $x_{\text{legacy}} \in \mathbb{R}^{38}$ and $x_{\text{modern}} \in \mathbb{R}^{78}$:
+\begin{align}
+h_{\text{legacy}} &= \text{GELU}(\text{LN}(W_{\text{legacy}} x_{\text{legacy}} + b_{\text{legacy}})), \\
+h_{\text{modern}} &= \text{GELU}(\text{LN}(W_{\text{modern}} x_{\text{modern}} + b_{\text{modern}})), \\
+z &= h + \text{Manifold}(h), \\
+\text{Manifold}(h) &= \text{GELU}(\text{LN}(W_2 \cdot \text{Dropout}_{0.1}(\text{GELU}(\text{LN}(W_1 h + b_1))) + b_2)).
+\end{align}
+
+\subsection{QuantumTunnel Stabilization Layer}
+Given learnable per-channel barriers constrained strictly positive via $\beta = \max(\beta_{\text{raw}}, 10^{-4})$ (initialized at 0.15) and $\epsilon = 10^{-6}$:
+\begin{equation}
+s = \text{QT}(z, \beta) = \beta \odot \tanh\!\left(\frac{z}{\beta + \epsilon}\right).
+\end{equation}
+\textbf{Theorem 1 (Output Boundedness).} For any $z \in \mathbb{R}^{128}$ (including any masked input $x \odot M$) and $\beta_i > 0$, $|s_i| < \beta_i$ for finite $z_i$ ($|s_i| \le \beta_i$ in the limit). \\
+\textbf{Theorem 2 (1-Lipschitz Non-Amplification).} Since $|\partial \text{QT}_i/\partial z_i| = \frac{\beta_i}{\beta_i+\epsilon}\,\text{sech}^2(z_i/(\beta_i+\epsilon)) < 1$, $\|s(x+\delta)-s(x)\|_\infty \le \|z(x+\delta)-z(x)\|_\infty$. \\
+\textbf{Theorem 3 (Residual Gradient Flow).} From $z = h + M(h)$, $\partial \mathcal{L}/\partial h = (\partial \mathcal{L}/\partial z)(I + \partial M/\partial h)$, providing an identity gradient highway that mitigates vanishing gradients even when $M$ saturates.
+
+\subsection{Two-Layer Decision Head and Per-Era OOD Guardrail}
+Raw unnormalized logits are computed as:
+\begin{equation}
+\ell(x) = W_{\text{out}} \cdot \text{SiLU}(W_h s + b_h) + b_{\text{out}} \in \mathbb{R}^2, \qquad p = \text{Softmax}(\ell(x)).
+\end{equation}
+An optional inference-time Clarity Amplification rule ($\max(p) > 0.85 \to \text{one-hot}$) is available for hard alerting, and is kept disabled during calibration, ROC-AUC, and Energy evaluation. In enterprise mode, inputs are rejected if either the per-era Mahalanobis distance (on unstabilized latent vectors $z$) or the raw-logit Free Energy $E(x) = -\log\sum_c \exp(\ell_c(x))$ exceeds the 99.5th percentile of benign calibration flows:
+\begin{itemize}
+    \item Legacy: Mahalanobis threshold $= 19.38$, Free Energy threshold $= -0.89$.
+    \item Modern: Mahalanobis threshold $= 15.96$, Free Energy threshold $= -1.63$.
+\end{itemize}
+
+\subsection{Preprocessing and Multi-Regime Training}
+To handle heavy-tailed byte/rate telemetry (values up to $2.07\times 10^9$ in CICIDS-2017 and $4.00\times 10^8$ in KDD), all inputs undergo $\text{sign}(x)\log(1+|x|)$, followed by a \texttt{StandardScaler} fitted exclusively on the training split and clipping to $[-10, 10]$.
+
+Training runs for 400 epochs (\texttt{batch\_size=256}, \texttt{AdamW}, cosine annealing, gradient clip 1.0, EMA decay 0.994, zero weight decay on barriers/biases/LayerNorm) using 10,000 training samples per domain and disjoint validation (2,000), calibration (2,000), and held-out test (4,000) splits. Modern loss combines clean traffic (0.35), dedicated noise-free random masking centered on 80\% dropout (1.25), compound quad-noise (0.50), and progressive PGD-7 ($\epsilon: 0.05\to 0.22$, weight 0.55). Legacy uses Mixup ($\alpha=0.3$), label smoothing (0.05), masking, light PGD, and tapered gate learning rate after epoch 60 to prevent overfitting. The best EMA checkpoint occurred at Epoch 320 (validation combined robust F1 = 88.91\%).
+
+\section{Experimental Validation}
+
+\subsection{Cross-Era Clean Baseline}
+All evaluations use raw, unsnapped predictions on strictly disjoint held-out splits with \texttt{Python 3.12} and \texttt{PyTorch 2.9.1} (Table~\ref{tab:clean}).
+
+\begin{table}[h]
+\centering
+\caption{Cross-Era Clean Performance (10,000 Train Samples/Domain)}
+\label{tab:clean}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Dataset / Split} & \textbf{n} & \textbf{Acc.} & \textbf{F1} & \textbf{FPR} & \textbf{AUC} \\
+\midrule
+KDD Cup 1999 (raw, 70.5\% dups) & 10,000 & 99.85\% & 99.91\% & 0.15\% & 1.0000 \\
+KDD Cup 1999 (deduplicated) & 10,000 & 99.61\% & 99.51\% & 0.46\% & 0.9997 \\
+NSL-KDD \texttt{KDDTest+} (unseen) & 4,000 & 74.38\%$^{\ast}$ & 71.74\% & 2.84\% & 0.9570 \\
+CICIDS-2017 (all 8 CSVs) & 4,000 & 99.30\%$^{\dagger}$ & 98.23\% & 0.65\% & 0.9995 \\
+\bottomrule
+\multicolumn{6}{l}{\footnotesize $^{\ast}$At calibrated $\tau=0.981$ (83.95\% Acc / 84.09\% F1 at $\tau=0.05$). $^{\dagger}$99.40\% at $\tau=0.50$.}
+\end{tabular}
+\end{table}
+
+\subsection{Catastrophic Stress Testing (CICIDS-2017, $n=4,000$, $\tau=0.427$)}
+Table~\ref{tab:stress} summarizes all single-vector and simultaneous quad-vector stress evaluations using the fixed calibration threshold ($\tau=0.4266$, zero per-attack threshold tuning).
+
+\begin{table}[h]
+\centering
+\caption{Catastrophic Stress Results on Held-Out CICIDS-2017 ($n=4,000$)}
+\label{tab:stress}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Scenario} & \textbf{Acc.} & \textbf{F1} & \textbf{TPR} & \textbf{FPR} & \textbf{AUC} \\
+\midrule
+Clean baseline & 99.30\% & 98.23\% & 99.11\% & 0.65\% & 0.9995 \\
+50\% telemetry loss ($\text{TC}=0.9889$) & 98.20\% & 95.38\% & 94.77\% & 0.96\% & 0.9965 \\
+80\% telemetry loss ($\text{TC}=0.9539$) & 94.73\% & 86.13\% & 83.55\% & 2.55\% & 0.9798 \\
+Gaussian noise $\sigma=0.1$ & 99.25\% & 98.10\% & 98.72\% & 0.62\% & 0.9994 \\
+Gaussian noise $\sigma=0.3$ & 99.17\% & 97.91\% & 98.47\% & 0.65\% & 0.9990 \\
+Gaussian noise $\sigma=0.5$ & 98.02\% & 94.89\% & 93.49\% & 0.87\% & 0.9936 \\
+Correlated drift ($0.5$) & 99.28\% & 98.17\% & 98.98\% & 0.65\% & 0.9994 \\
+Feature blackout (first 30) & 97.15\% & 92.42\% & 88.65\% & 0.78\% & 0.9936 \\
+FGSM ($\epsilon=0.15$) & 99.08\% & 97.66\% & 98.47\% & 0.78\% & 0.9963 \\
+PGD-7 ($\epsilon=0.05$) & 99.15\% & 97.85\% & 98.47\% & 0.68\% & 0.9983 \\
+PGD-7 ($\epsilon=0.20, \alpha=0.05$) & 98.72\% & 96.79\% & 98.21\% & 1.15\% & 0.9921 \\
+Quad-vector (FGSM+80\%+$\sigma$=0.4+20z) & 84.08\% & 53.40\% & 46.56\% & 6.78\% & 0.8316 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Same-Split Baselines and Ablations}
+Table~\ref{tab:baselines} compares QI-HIDS v1.0 against Standard DNN and Linear SVM baselines trained on the exact same 10,000-sample CICIDS-2017 split ($\tau=0.50$). QI-HIDS outperforms both baselines at every loss level from 0\% to 90\%, and exceeds Standard DNN by +30.63 percentage points in accuracy (+76.28 in F1) under PGD-7 ($\epsilon=0.20$).
+
+\begin{table}[h]
+\centering
+\caption{Verified Same-Split Baseline Comparison (CICIDS-2017, $n=4,000$)}
+\label{tab:baselines}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Method} & \textbf{0\%} & \textbf{50\%} & \textbf{80\%} & \textbf{90\%} & \textbf{PGD-7 (0.20)} \\
+\midrule
+Linear SVM & 97.92\% & 60.80\% & 60.35\% & 64.95\% & N/A \\
+Standard DNN & 99.38\% & 87.85\% & 80.45\% & 78.38\% & 68.27\% (F1 20.93\%) \\
+\textbf{QI-HIDS v1.0} & \textbf{99.40\%} & \textbf{98.25\%} & \textbf{95.62\%} & \textbf{89.20\%} & \textbf{98.90\% (F1 97.21\%)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation} reports a 30-epoch controlled ablation study on identical splits and random seed. Removing chaos augmentation collapses 80%-loss F1 from 66.12\% to 32.55\% ($-33.57$ pts), confirming worst-case training as the primary driver of telemetry-loss resilience.
+
+\begin{table}[h]
+\centering
+\caption{Controlled 30-Epoch Ablation Study (CICIDS-2017, $n=4,000$)}
+\label{tab:ablation}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Configuration} & \textbf{Clean Acc.} & \textbf{Clean F1} & \textbf{80\% Acc.} & \textbf{80\% F1} \\
+\midrule
+Full Tunneling Learning & 91.58\% & 81.81\% & 81.35\% & 66.12\% \\
+w/o Quantum Stabilizer & 93.43\% & 85.22\% & 82.33\% & 66.92\% \\
+w/o Chaos Augmentation & 99.35\% & 98.34\% & 81.35\% & \textbf{32.55\%} \\
+w/o Residual Connections & 92.53\% & 83.43\% & 81.63\% & 66.36\% \\
+w/o Holographic Dropout & 93.70\% & 85.67\% & 80.05\% & 64.69\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion and Limitations}
+On a 100K-row CICIDS-2017 diagnostic ceiling test, \texttt{HistGBM} achieved 99.22\% (50\% loss), 97.22\% (80\% loss), and 83.83\% / 39.25\% F1 (quad-noise \textit{without} FGSM). Thus our 10K-sample, 57,666-parameter QI-HIDS v1.0 sits within 1.6\% of a 10$\times$-data tree oracle at 80\% loss and surpasses its F1 on quad-vector chaos even with FGSM included. Remaining limitations include: (i) binary classification only, (ii) no formal PAC generalization bound, (iii) evaluation on tabular benchmark datasets spanning an 18-year evolution (1999--2017) rather than live SOC streams, and (iv) sensitivity of rare attack classes (e.g., Bot) under extreme subsampling.
+
+\section{Conclusion}
+Tunneling Learning (QI-HIDS v1.0) demonstrates that a compact 57,666-parameter dual-era model trained on 10,000 samples per domain achieves strong accuracy and exceptional robustness across both clean and severely degraded network telemetry—retaining 95.62\% accuracy at 80\% feature loss and 98.90\% under PGD-7 ($\epsilon=0.20$) at $\tau=0.50$ (94.73\% and 98.72\% at calibrated $\tau=0.427$), 99.61\% on deduplicated KDD Cup 1999, and 0.9570 ROC-AUC on unseen-attack NSL-KDD \texttt{KDDTest+}. All scripts, model checkpoints, raw JSON logs, and regenerated figures are available at \url{https://doi.org/10.5281/zenodo.18596236}.
+
+\begin{thebibliography}{99}
+\bibitem{snell2017} J. Snell, K. Swersky, and R. Zemel, ``Prototypical networks for few-shot learning,'' in \textit{NeurIPS}, 2017, pp. 4077--4087.
+\bibitem{vinyals2016} O. Vinyals, C. Blundell, T. Lillicrap, K. Kavukcuoglu, and D. Wierstra, ``Matching networks for one shot learning,'' in \textit{NeurIPS}, 2016, pp. 3630--3638.
+\bibitem{finn2017} C. Finn, P. Abbeel, and S. Levine, ``Model-agnostic meta-learning for fast adaptation of deep networks,'' in \textit{ICML}, 2017, pp. 1126--1135.
+\bibitem{oquab2014} M. Oquab, L. Bottou, I. Laptev, and J. Sivic, ``Learning and transferring mid-level image representations using convolutional neural networks,'' in \textit{CVPR}, 2014, pp. 1717--1724.
+\bibitem{zhang2018} H. Zhang, M. Cisse, Y. N. Dauphin, and D. Lopez-Paz, ``mixup: Beyond empirical risk minimization,'' in \textit{ICLR}, 2018.
+\bibitem{cubuk2019} E. D. Cubuk, B. Zoph, D. Mane, V. Vasudevan, and Q. V. Le, ``AutoAugment: Learning augmentation strategies from data,'' in \textit{CVPR}, 2019, pp. 113--123.
+\bibitem{szegedy2014} C. Szegedy et al., ``Intriguing properties of neural networks,'' in \textit{ICLR}, 2014.
+\bibitem{goodfellow2015} I. J. Goodfellow, J. Shlens, and C. Szegedy, ``Explaining and harnessing adversarial examples,'' in \textit{ICLR}, 2015.
+\bibitem{madry2018} A. Madry, A. Makelov, L. Schmidt, D. Tsipras, and A. Vladu, ``Towards deep learning models resistant to adversarial attacks,'' in \textit{ICLR}, 2018.
+\bibitem{cohen2019} J. Cohen, E. Rosenfeld, and Z. Kolter, ``Certified adversarial robustness via randomized smoothing,'' in \textit{ICML}, 2019, pp. 1310--1320.
+\bibitem{papernot2016} N. Papernot, P. McDaniel, X. Wu, S. Jha, and A. Swami, ``Distillation as a defense to adversarial perturbations against deep neural networks,'' in \textit{IEEE S\&P}, 2016, pp. 582--597.
+\bibitem{carlini2017} N. Carlini and D. Wagner, ``Towards evaluating the robustness of neural networks,'' in \textit{IEEE S\&P}, 2017, pp. 39--57.
+\bibitem{roesch1999} M. Roesch, ``Snort: Lightweight intrusion detection for networks,'' in \textit{USENIX LISA}, 1999, pp. 229--238.
+\bibitem{suricata2010} Open Information Security Foundation, ``Suricata IDS/IPS Engine,'' \url{https://suricata.io}, 2010.
+\bibitem{farhi2014} E. Farhi, J. Goldstone, and S. Gutmann, ``A quantum approximate optimization algorithm,'' arXiv:1411.4028, 2014.
+\bibitem{han2002} K.-H. Han and J.-H. Kim, ``Quantum-inspired evolutionary algorithm for a class of combinatorial optimization,'' \textit{IEEE Trans. Evol. Comput.}, vol. 6, no. 6, pp. 580--593, 2002.
+\bibitem{biamonte2017} J. Biamonte et al., ``Quantum machine learning,'' \textit{Nature}, vol. 549, no. 7671, pp. 195--202, 2017.
+\bibitem{greydanus2019} S. Greydanus, M. Dzamba, and J. Yosinski, ``Hamiltonian neural networks,'' in \textit{NeurIPS}, 2019, pp. 15379--15389.
+\bibitem{chen2018} R. T. Q. Chen, Y. Rubanova, J. Bettencourt, and D. K. Duvenaud, ``Neural ordinary differential equations,'' in \textit{NeurIPS}, 2018, pp. 6571--6583.
+\end{thebibliography}
+
+\end{document}

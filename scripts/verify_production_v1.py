@@ -24,7 +24,7 @@ def verify_active_manifold():
     
     # Test on random feature sets
     print("\n[INFERENCE TEST]")
-    legacy_sample = [0.1] * 36
+    legacy_sample = [0.1] * 38
     modern_sample = [-0.5] * 78
     
     res_l = engine.detect(legacy_sample, era='legacy')

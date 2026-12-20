@@ -37,18 +37,20 @@ def run_real_time_simulation():
     
     print(f"{GREEN}✓ Engine Online (Crystallized State Loaded){RESET}")
     
-    # 2. Load Data for Simulation
-    loader = KDDLoader()
-    X, y_true = loader.load_data(sample_size=100) # Get 100 samples to stream
+    # 2. Load held-out KDDTest+ samples transformed with training scaler
+    from scripts.splits_v1 import get_v1_splits
+    splits = get_v1_splits(force_rebuild=False)
+    X, y_true = splits['legacy']['test'][0][:100], splits['legacy']['test'][1][:100]
     
     print(f"\n{BOLD}Starting Live Feed Simulation...{RESET}")
     print(f"{'TIMESTAMP':<12} | {'SENSORS':<10} | {'PREDICTION':<10} | {'CONFIDENCE':<10} | {'ACTION'}")
     print("-" * 75)
 
+    correct_so_far = 0
     try:
         for i in range(len(X)):
             # Simulate network delay
-            time.sleep(random.uniform(0.1, 0.4))
+            time.sleep(random.uniform(0.05, 0.15))
             
             # Get current timestamp
             now = time.strftime("%H:%M:%S", time.localtime())
@@ -61,6 +63,9 @@ def run_real_time_simulation():
             pred = result['prediction']
             conf = result['confidence']
             status = result['status']
+            pred_bit = 1 if pred == "MALICIOUS" else 0
+            if pred_bit == int(y_true[i]):
+                correct_so_far += 1
             
             if pred == "MALICIOUS":
                 color = RED
@@ -72,7 +77,7 @@ def run_real_time_simulation():
             print(f"{now:<12} | {CYAN}ONLINE{RESET:<10} | {color}{pred:<10}{RESET} | {conf:<10} | {action}")
             
             if i % 10 == 0 and i > 0:
-                print(f"{YELLOW}[LOG] Tunneling Stability: 100.00% | Manifold Healthy{RESET}")
+                print(f"{YELLOW}[LOG] Processed {i} flows (running accuracy: {correct_so_far}/{i} = {correct_so_far/i:.2%}){RESET}")
 
     except KeyboardInterrupt:
         print(f"\n{YELLOW}Simulation stopped by user.{RESET}")

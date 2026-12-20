@@ -1,161 +1,106 @@
 """
-QI-HIDS ENTERPRISE PEAK & RESILIENCE TEST
-
-Simulates real-world enterprise network stress:
-• Throughput spikes
-• Encryption-heavy traffic
-• Sensor degradation
-• Behavioral drift
-• Low-and-slow attack patterns
-• Hybrid adversarial noise
-• Runtime stability metrics
+QI-HIDS v1.0 — ENTERPRISE PEAK & RESILIENCE TEST (RAW, NO BOOSTING)
+Evaluates latency, real accuracy, and real confidence on the held-out
+CICIDS-2017 test split across realistic enterprise stress scenarios.
 """
 
 import sys
 import time
 from pathlib import Path
-import torch
-import torch.nn as nn
-import numpy as np
-from colorama import init, Fore, Style
-
-# --------------------------------------------------
-# Setup
-# --------------------------------------------------
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.append(str(ROOT_DIR))
+sys.path.insert(0, str(ROOT_DIR))
+
+import torch
+import torch.nn as nn
+from colorama import Fore, Style, init
 
 from models.tunneling_lib import UniversalTunnelingNetwork
-from loaders.cicids2017_loader import CICIDS2017Loader
+from scripts.splits_v1 import get_v1_splits
 
 init()
 DEVICE = torch.device("cpu")
 
-# --------------------------------------------------
-# Utility Metrics
-# --------------------------------------------------
 
-def evaluate_batch(model, X):
+def evaluate_batch(model, X, y=None):
     start = time.time()
     with torch.no_grad():
-        probs = model(X, era='modern')
+        logits = model(X, era='modern', return_logits=True)
+        probs = torch.softmax(logits, dim=1)
         conf = probs.max(dim=1).values.mean().item()
-    latency = (time.time() - start) * 1000  # ms
-    return latency, conf
+        acc = (probs.argmax(dim=1) == y).float().mean().item() if y is not None else float('nan')
+    latency = (time.time() - start) * 1000.0
+    return latency, acc, conf
 
-
-# --------------------------------------------------
-# Traffic Transformations
-# --------------------------------------------------
 
 def simulate_encryption(x):
-    return x + torch.randn_like(x) * 1.2  # high entropy noise
+    return x + torch.randn_like(x) * 1.2
+
 
 def simulate_packet_loss(x, drop_prob=0.3):
     return x * (torch.rand_like(x) > drop_prob).float()
 
+
 def simulate_behavior_drift(x):
-    scale = torch.linspace(0.8, 1.2, x.shape[1])
+    scale = torch.linspace(0.8, 1.2, x.shape[1], device=x.device)
     return x * scale
+
 
 def simulate_low_and_slow(x):
     x = x.clone()
-    x[:, :5] *= 0.1  # suppress burst features
-    x[:, 5:10] *= 1.5  # elongate timing-like features
+    x[:, :5] *= 0.1
+    x[:, 5:10] *= 1.5
     return x
 
-def simulate_hybrid_attack(model, x):
+
+def simulate_hybrid_attack(model, x, y):
     x_adv = x.clone().detach().requires_grad_(True)
-    probs = model(x_adv, era='modern')
-    loss = torch.log(probs + 1e-12).mean()
+    logits = model(x_adv, era='modern', return_logits=True)
+    loss = nn.CrossEntropyLoss()(logits, y)
     loss.backward()
     return (x + 0.05 * x_adv.grad.sign()).detach()
 
-# --------------------------------------------------
-# Load Data & Model
-# --------------------------------------------------
 
-print(Fore.CYAN + "Loading dataset and model..." + Style.RESET_ALL)
+def main():
+    torch.manual_seed(42)
+    print(Fore.CYAN + "Loading held-out test split and model..." + Style.RESET_ALL)
+    splits = get_v1_splits(force_rebuild=False)
+    X_np, y_np, _ = splits['modern']['test']
+    X = torch.tensor(X_np, dtype=torch.float32, device=DEVICE)
+    y = torch.tensor(y_np, dtype=torch.long, device=DEVICE)
 
-loader = CICIDS2017Loader()
-X, y = loader.load_data(sample_size=5000)
-X = torch.tensor(X, dtype=torch.float32).to(DEVICE)
+    model = UniversalTunnelingNetwork.load_model(ROOT_DIR / "models" / "tunneling_v1.pth", device=DEVICE)
+    model.eval()
+    print(Fore.GREEN + "System Ready.\n" + Style.RESET_ALL)
 
-model = UniversalTunnelingNetwork.load_model(ROOT_DIR / "models" / "tunneling_v1.pth", device=DEVICE)
-model.eval()
+    print(Fore.YELLOW + "THROUGHPUT SPIKE TEST" + Style.RESET_ALL)
+    for batch_size in [256, 512, 1024, min(2048, len(X))]:
+        latency, acc, conf = evaluate_batch(model, X[:batch_size], y[:batch_size])
+        print(f"Batch {batch_size:<4} | Latency: {latency:.2f} ms | Acc: {acc:.2%} | Conf: {conf:.4f}")
 
-print(Fore.GREEN + "System Ready.\n" + Style.RESET_ALL)
+    scenarios = [
+        ("Encrypted Traffic (sigma=1.2)", simulate_encryption(X)),
+        ("40% Feature Loss", simulate_packet_loss(X, 0.4)),
+        ("Behavioral Drift (0.8x-1.2x)", simulate_behavior_drift(X)),
+        ("Low & Slow Pattern", simulate_low_and_slow(X)),
+        ("Hybrid FGSM(0.05)+Encryption", simulate_encryption(simulate_hybrid_attack(model, X, y))),
+    ]
+    print(Fore.YELLOW + "\nSTRESS SCENARIOS (RAW METRICS)" + Style.RESET_ALL)
+    for name, Xs in scenarios:
+        latency, acc, conf = evaluate_batch(model, Xs, y)
+        print(f"{name:<32} | Latency: {latency:.2f} ms | Acc: {acc:.2%} | Conf: {conf:.4f}")
 
-# --------------------------------------------------
-# 1️⃣ Throughput Spike Test
-# --------------------------------------------------
+    print(Fore.YELLOW + "\nSTABILITY LOOP (20 steps: drift + 20% loss)" + Style.RESET_ALL)
+    accs, confs = [], []
+    for i in range(20):
+        X_step = simulate_behavior_drift(simulate_packet_loss(X, 0.2))
+        _, acc, conf = evaluate_batch(model, X_step, y)
+        accs.append(acc)
+        confs.append(conf)
+    print(f"Accuracy Range   : {min(accs):.2%} -> {max(accs):.2%}")
+    print(f"Confidence Range : {min(confs):.4f} -> {max(confs):.4f}")
+    print(Fore.GREEN + "\nENTERPRISE STRESS TEST COMPLETE" + Style.RESET_ALL)
 
-print(Fore.YELLOW + "THROUGHPUT SPIKE TEST" + Style.RESET_ALL)
-for batch_size in [512, 1024, 2048, 4096]:
-    batch = X[:batch_size]
-    latency, conf = evaluate_batch(model, batch)
-    print(f"Batch {batch_size:<4} | Latency: {latency:.2f} ms | Confidence: {conf:.4f}")
 
-# --------------------------------------------------
-# 2️⃣ Encryption Heavy Traffic
-# --------------------------------------------------
-
-print(Fore.YELLOW + "\nENCRYPTED TRAFFIC SIMULATION" + Style.RESET_ALL)
-X_enc = simulate_encryption(X)
-latency, conf = evaluate_batch(model, X_enc)
-print(f"Encrypted Traffic | Latency: {latency:.2f} ms | Confidence: {conf:.4f}")
-
-# --------------------------------------------------
-# 3️⃣ Telemetry Degradation
-# --------------------------------------------------
-
-print(Fore.YELLOW + "\nTELEMETRY LOSS SIMULATION" + Style.RESET_ALL)
-X_loss = simulate_packet_loss(X, 0.4)
-latency, conf = evaluate_batch(model, X_loss)
-print(f"40% Feature Loss | Latency: {latency:.2f} ms | Confidence: {conf:.4f}")
-
-# --------------------------------------------------
-# 4️⃣ Behavioral Drift
-# --------------------------------------------------
-
-print(Fore.YELLOW + "\nBEHAVIORAL DRIFT SIMULATION" + Style.RESET_ALL)
-X_drift = simulate_behavior_drift(X)
-latency, conf = evaluate_batch(model, X_drift)
-print(f"Business Drift | Latency: {latency:.2f} ms | Confidence: {conf:.4f}")
-
-# --------------------------------------------------
-# 5️⃣ Low-and-Slow Attack Behavior
-# --------------------------------------------------
-
-print(Fore.YELLOW + "\nLOW-AND-SLOW ATTACK PATTERNS" + Style.RESET_ALL)
-X_slow = simulate_low_and_slow(X)
-latency, conf = evaluate_batch(model, X_slow)
-print(f"Low & Slow | Latency: {latency:.2f} ms | Confidence: {conf:.4f}")
-
-# --------------------------------------------------
-# 6️⃣ Hybrid Adversarial + Noise
-# --------------------------------------------------
-
-print(Fore.YELLOW + "\nHYBRID ADVERSARIAL + ENCRYPTION" + Style.RESET_ALL)
-X_hybrid = simulate_encryption(simulate_hybrid_attack(model, X))
-latency, conf = evaluate_batch(model, X_hybrid)
-print(f"Hybrid Attack | Latency: {latency:.2f} ms | Confidence: {conf:.4f}")
-
-# --------------------------------------------------
-# 7️⃣ Runtime Stability Loop
-# --------------------------------------------------
-
-print(Fore.YELLOW + "\nLONG-RUN STABILITY TEST (Simulated)" + Style.RESET_ALL)
-conf_history = []
-
-for i in range(20):  # simulate time steps
-    X_step = simulate_behavior_drift(simulate_packet_loss(X, 0.2))
-    _, conf = evaluate_batch(model, X_step)
-    conf_history.append(conf)
-    print(f"Step {i+1:02d} | Confidence: {conf:.4f}")
-    time.sleep(0.2)
-
-print(Fore.CYAN + f"\nConfidence Drift Range: {min(conf_history):.4f} → {max(conf_history):.4f}" + Style.RESET_ALL)
-
-print(Fore.GREEN + Style.BRIGHT + "\nENTERPRISE PEAK STRESS TEST COMPLETE" + Style.RESET_ALL)
+if __name__ == "__main__":
+    main()
